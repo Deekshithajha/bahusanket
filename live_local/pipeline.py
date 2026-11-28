@@ -166,17 +166,20 @@ class Signer:
         return q
 
     @torch.no_grad()
-    def default_pipeline(self, sentences, seed=19):
+    def default_pipeline(self, sentences, seed=19, scale=1.0):
         torch.manual_seed(seed)
         d = T.CodeTextData(sentences, [np.zeros(2, np.int64)] * len(sentences), self.tokenizer, self.cfg["max_codes"])
         idx = list(range(len(sentences)))
-        Pc = np.maximum(2, np.round(self.predict_frames(sentences) / 4)).astype(int)
+        Pc = np.maximum(2, np.round(self.predict_frames(sentences) * scale / 4)).astype(int)
         base = self.generate_len(d, idx, self.S_GUIDE, np.floor(Pc * 0.8).astype(int), np.ceil(Pc * 1.25).astype(int))
         full = self.pred.fill(torch.as_tensor(d.ids, device=POSE_DEVICE), torch.as_tensor(d.attn, device=POSE_DEVICE), base, 1.0)
         return [self.fix_bones(p) for p in RVQ.codes_to_poses_rvq(self.rvq, full, POSE_DEVICE)]
 
     def plausible(self, p):
-        """Share of frames that look like a person facing the camera: face above the shoulders, shoulder width near 1."""
+        return float(np.mean(self.plausible_mask(p)))
+
+    def plausible_mask(self, p):
+        """Per frame: does it look that look like a person facing the camera: face above the shoulders, shoulder width near 1."""
         p = np.asarray(p, np.float32)
         bd = LAY["body"]; ls, rs = p[:, bd["l_shoulder"]], p[:, bd["r_shoulder"]]
         sw = np.linalg.norm(ls - rs, axis=1)
@@ -187,7 +190,34 @@ class Signer:
         swn = np.maximum(sw, 1e-6)
         chin_dx = np.abs(f(152)[:, 0] - (ls[:, 0] + rs[:, 0]) / 2) / swn
         face_w = np.abs(f(234)[:, 0] - f(454)[:, 0]) / swn
-        return float(np.mean((face_y < -0.1) & (sw > 0.7) & (sw < 1.4) & (chin_dx < 0.3) & (face_w > 0.32) & (face_w < 0.7)))
+        return (face_y < -0.1) & (sw > 0.7) & (sw < 1.4) & (chin_dx < 0.3) & (face_w > 0.32) & (face_w < 0.7)
+
+    def repair(self, p, min_keep=25):
+        """Last resort when every sample of a piece still has frames that are not a person (seen on "I love you", 28 Nov:
+        the first 2 s were fine, then the body fell apart). Bad stretches are widened by 2 frames; a bad stretch at the
+        end is cut off (the model had run past what it had to say), and one at the start or in the middle is replaced
+        by a smooth blend between the good frames on each side. A piece with no good frame at all is left as it is."""
+        p = np.asarray(p, np.float32).copy()
+        good = self.plausible_mask(p)
+        if good.all() or not good.any():
+            return p
+        bad = ~good
+        for _ in range(2):
+            bad = bad | np.r_[bad[1:], False] | np.r_[False, bad[:-1]]
+        good = ~bad
+        if not good.any():
+            return p
+        last = int(np.nonzero(good)[0][-1])
+        p = p[:max(last + 1, min(min_keep, len(p)))]; good = good[:len(p)]
+        gi = np.nonzero(good)[0]
+        for t in np.nonzero(~good)[0]:
+            a = gi[gi < t]; b = gi[gi > t]
+            if len(a) and len(b):
+                a, b = a[-1], b[0]; w = (t - a) / (b - a); w = w * w * (3 - 2 * w)
+                p[t] = (1 - w) * p[a] + w * p[b]
+            else:
+                p[t] = p[a[-1]] if len(a) else p[b[0]]
+        return p
 
     def generate_checked(self, sentences, seed=19, tries=None):
         """The default pipeline, plus a safety check: the model is sampled, and on some inputs (often very short or unusual
@@ -197,7 +227,10 @@ class Signer:
         best = [None] * len(sentences); score = [-1.0] * len(sentences); n = [0] * len(sentences)
         todo = list(range(len(sentences)))
         for t in range(tries):
-            out = self.default_pipeline([sentences[k] for k in todo], seed=seed + 1000 * t)
+            # later tries also ask for a shorter clip: on short sentences the model often signs the words well and then,
+            # with time left to fill, drifts into poses that are not a person
+            scale = 1.0 if t < 3 else (0.8 if t < 6 else 0.65)
+            out = self.default_pipeline([sentences[k] for k in todo], seed=seed + 1000 * t, scale=scale)
             for k, p in zip(todo, out):
                 q = self.plausible(p); n[k] += 1
                 if q > score[k]:
@@ -206,6 +239,8 @@ class Signer:
             if not todo:
                 break
         self.last_scores = [round(v, 2) for v in score]
+        best = [self.repair(p) for p in best]   # also tidies the few odd frames a passing sample may still have
+        self.last_fixed = [round(self.plausible(p), 2) for p in best]
         return best, n
 
     # ---------- notebook 18: depth ----------
@@ -272,7 +307,7 @@ class Signer:
                "timing": {"translate": round(t1 - t0, 1), "generate": round(t2 - t1, 1), "depth": round(t3 - t2, 1)}}
         self.seen[(lang, text)] = res
         self.log(f"[{time.strftime('%H:%M:%S')}] {lang}: {text[:60]!r} -> {len(segs)} pieces, {clip['n'] / 25:.1f}s of signing, "
-                 f"samples {self.last_tries}, facing-camera score {self.last_scores}, took {t3 - t0:.1f}s (translate {t1 - t0:.1f}, generate {t2 - t1:.1f}, depth {t3 - t2:.1f})")
+                 f"samples {self.last_tries}, facing-camera score {self.last_scores} (after repair {self.last_fixed}), took {t3 - t0:.1f}s (translate {t1 - t0:.1f}, generate {t2 - t1:.1f}, depth {t3 - t2:.1f})")
         return res
 
     def get_translator(self):

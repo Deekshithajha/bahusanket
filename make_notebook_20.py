@@ -212,6 +212,63 @@ def detect_lang(text):
     kn = len(re.findall(r"[ಀ-೿]", text)); hi = len(re.findall(r"[ऀ-ॿ]", text))
     return "kn" if kn > max(hi, 2) else "hi" if hi > 2 else "en"
 
+# Safety check (same as the laptop version). The model is sampled, and on some inputs (often short ones such as "I love you")
+# a sample signs well for a moment and then falls apart into a body that is not a person. Each piece is checked frame by
+# frame; failing pieces are sampled again (later tries ask for a shorter clip), and any odd frames left are cut or smoothed.
+MAX_TRIES = 8
+def tidy(s):
+    s = s.strip(); s = s[:1].upper() + s[1:]
+    return s if s[-1:] in ".!?" else s + "."
+_PIDX = [int(v) for v in POINT_IDX]
+def plausible_mask(p):
+    p = np.asarray(p, np.float32)
+    ls, rs = p[:, bd["l_shoulder"]], p[:, bd["r_shoulder"]]
+    sw = np.linalg.norm(ls - rs, axis=1); swn = np.maximum(sw, 1e-6)
+    face_y = p[:, LAY["parts"]["face"], 1].mean(1) - (ls[:, 1] + rs[:, 1]) / 2
+    f = lambda m: p[:, _PIDX.index(33 + m)]
+    chin_dx = np.abs(f(152)[:, 0] - (ls[:, 0] + rs[:, 0]) / 2) / swn
+    face_w = np.abs(f(234)[:, 0] - f(454)[:, 0]) / swn
+    return (face_y < -0.1) & (sw > 0.7) & (sw < 1.4) & (chin_dx < 0.3) & (face_w > 0.32) & (face_w < 0.7)
+def plausible(p):
+    return float(np.mean(plausible_mask(p)))
+def repair(p, min_keep=25):
+    p = np.asarray(p, np.float32).copy(); good = plausible_mask(p)
+    if good.all() or not good.any():
+        return p
+    bad = ~good
+    for _ in range(2):
+        bad = bad | np.r_[bad[1:], False] | np.r_[False, bad[:-1]]
+    good = ~bad
+    if not good.any():
+        return p
+    last = int(np.nonzero(good)[0][-1]); p = p[:max(last + 1, min(min_keep, len(p)))]; good = good[:len(p)]
+    gi = np.nonzero(good)[0]
+    for t in np.nonzero(~good)[0]:
+        a = gi[gi < t]; b = gi[gi > t]
+        if len(a) and len(b):
+            a, b = a[-1], b[0]; w = (t - a) / (b - a); w = w * w * (3 - 2 * w); p[t] = (1 - w) * p[a] + w * p[b]
+        else:
+            p[t] = p[a[-1]] if len(a) else p[b[0]]
+    return p
+def generate_checked(seg_en, seed=19):
+    best = [None] * len(seg_en); score = [-1.0] * len(seg_en); n = [0] * len(seg_en); todo = list(range(len(seg_en)))
+    for t in range(MAX_TRIES):
+        scale = 1.0 if t < 3 else (0.8 if t < 6 else 0.65)
+        tx = [seg_en[k] for k in todo]
+        d_ = T.CodeTextData(tx, [np.zeros(2, np.int64)] * len(tx), tokenizer, CFG["max_codes"]); ix = list(range(len(tx)))
+        torch.manual_seed(seed + 1000 * t)
+        Pc = np.maximum(2, np.round(predict_frames(tx) * scale / 4)).astype(int)
+        out = finish(d_, ix, generate_len(d_, ix, S_GUIDE, np.floor(Pc * 0.8).astype(int), np.ceil(Pc * 1.25).astype(int)))
+        for k, p in zip(todo, out):
+            q = plausible(p); n[k] += 1
+            if q > score[k]:
+                best[k], score[k] = p, q
+        todo = [k for k in todo if score[k] < 0.9]
+        if not todo:
+            break
+    best = [repair(p) for p in best]
+    return best, n, [round(v, 2) for v in score], [round(plausible(p), 2) for p in best]
+
 GPU_LOCK = threading.Lock(); SEEN = {}; N_LIVE = [0]
 def make_paragraph(text, lang="auto"):
     text = re.sub(r"\s+", " ", (text or "").strip())[:1500]
@@ -225,12 +282,11 @@ def make_paragraph(text, lang="auto"):
     t0 = time.time()
     sents = split_sentences(text) or [text]
     en = sents if lang == "en" else translate(sents, lang)
-    segs = [{"src": s, "en": piece} for s, e in zip(sents, en) for piece in chunk_english(e)][:MAX_PIECES]
+    segs = [{"src": s, "en": tidy(piece)} for s, e in zip(sents, en) for piece in chunk_english(e)][:MAX_PIECES]
     t1 = time.time()
     seg_en = [g["en"] for g in segs]
     with GPU_LOCK:
-        d_ = T.CodeTextData(seg_en, [np.zeros(2, np.int64)] * len(seg_en), tokenizer, CFG["max_codes"])
-        poses = default_pipeline(d_, list(range(len(seg_en))), seg_en, seed=19)
+        poses, tries_, score_, fixed_ = generate_checked(seg_en)
         t2 = time.time()
         variants = {}
         for mth in (JOIN, "cut"):
@@ -246,7 +302,7 @@ def make_paragraph(text, lang="auto"):
            "timing": {"translate": round(t1 - t0, 1), "generate": round(t2 - t1, 1), "depth": round(t3 - t2, 1)}}
     SEEN[(lang, text)] = res
     print(f"[{time.strftime('%H:%M:%S')}] {lang}: {text[:60]!r} -> {len(segs)} pieces, {clip['n'] / 25:.1f}s of signing, "
-          f"took {t3 - t0:.1f}s (translate {t1 - t0:.1f}, generate {t2 - t1:.1f}, depth {t3 - t2:.1f})", flush=True)
+          f"samples {tries_}, facing-camera score {score_} (after repair {fixed_}), took {t3 - t0:.1f}s (translate {t1 - t0:.1f}, generate {t2 - t1:.1f}, depth {t3 - t2:.1f})", flush=True)
     return res
 
 # warm-up: one English and one Hindi sentence (the first run of each step is the slowest)
